@@ -1,5 +1,6 @@
 User-agent: *
 Allow: /
 Disallow: /privacy
+Disallow: /admin
 
 Sitemap: https://buyingofficeinchina.com/sitemap.xml
