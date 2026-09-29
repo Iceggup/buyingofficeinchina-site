@@ -337,7 +337,8 @@ border:1px dashed var(--line-2,#d6cbb9);border-radius:12px;font-size:14.5px}
 .login input[type=password]{width:100%;font:inherit;font-size:14px;padding:11px 13px;
 border:1px solid var(--line);border-radius:9px;margin:6px 0 14px}
 .foot{margin-top:26px;font-size:12.5px;color:var(--muted);text-align:center}
-@media print{.actions,#q,.mark{display:none}}
+@media print{body{background:#fff}.actions,#q,.mark{display:none}
+.row{break-inside:avoid;border-color:#bbb}.tag{border:1px solid #999}}
 `;
 
 function adminHead(extra) {
@@ -437,6 +438,7 @@ function renderInbox(rows, key) {
     "<div class=\"actions\">" +
     "<a class=\"btn\" href=\"/admin?key=" + encodeURIComponent(key) + "\">刷新</a>" +
     "<a class=\"btn p\" href=\"/api/leads?key=" + encodeURIComponent(key) + "\">下载 CSV</a>" +
+    "<button class=\"btn\" type=\"button\" id=\"pb\">打印</button>" +
     "</div></div>" +
     "<div class=\"stats\"><span>共 <b>" + rows.length + "</b> 条</span>" +
     "<span>未处理 <b>" + nu + "</b> 条</span>" +
@@ -461,6 +463,13 @@ function renderInbox(rows, key) {
     "for(var i=0;i<rows.length;i++){var hit=!v||rows[i].getAttribute('data-search').indexOf(v)>-1;" +
     "rows[i].style.display=hit?'':'none';if(hit)n++;}" +
     "document.title=(n?n+' / ':'')+'询盘收件箱';});}" +
+    // Print: the CSS already hides the chrome. Details are opened first so the
+    // spec / notes text makes it onto the paper too.
+    "var pb=document.getElementById('pb');" +
+    "if(pb){pb.addEventListener('click',function(){" +
+    "var d=document.querySelectorAll('#list details');" +
+    "for(var i=0;i<d.length;i++){d[i].open=true;}" +
+    "window.print();});}" +
     "})();" +
     "</script>";
 
