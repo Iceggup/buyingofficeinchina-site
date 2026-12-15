@@ -13,6 +13,11 @@
   "main": "worker/index.js",
   "compatibility_date": "2026-09-24",
 
+  // Daily digest at 09:00 Asia/Shanghai (01:00 UTC).
+  "triggers": {
+    "crons": ["0 1 * * *"]
+  },
+
   // keep NOTIFY_TO / LEAD_EXPORT_KEY (and any secrets) that are set in the dashboard
   "keep_vars": true,
 
@@ -30,5 +35,10 @@
       "database_name": "buyingofficeinchina",
       "database_id": "3004028a-bde0-42b6-a870-1ef6007059ba"
     }
+  ],
+
+  // Cloudflare Email Sending binding (optional; falls back to Resend if configured)
+  "send_email": [
+    { "name": "EMAIL", "remote": true }
   ]
 }

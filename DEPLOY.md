@@ -124,12 +124,14 @@ npx wrangler d1 execute ncm-sourcing --remote --file=schema.sql
 | 变量 | 必填 | 说明 |
 |---|---|---|
 | `DB` | 建议 | 上一步的 D1 绑定，不是普通变量 |
-| `NOTIFY_TO` | 建议 | 收到询盘后通知发到哪个邮箱 |
-| `RESEND_API_KEY` | 可选 | 邮件服务密钥。不填则只存 D1、不发邮件 |
-| `RESEND_FROM` | 可选 | 发信人，如 `Inquiries <inquiries@yourdomain.com>`，需在邮件服务里验证过域名 |
-| `LEAD_EXPORT_KEY` | 可选 | 导出 CSV 的口令，设了才开放 `/api/leads` |
+| `NOTIFY_TO` | 建议 | 询盘通知和每日日报发到哪个邮箱 |
+| `LEAD_EXPORT_KEY` | 可选 | 导出 CSV / 手动触发日报的口令，设了才开放 `/api/leads`、`/api/digest` |
+| `RESEND_API_KEY` | 可选 | 备用邮件服务密钥；Worker 优先用 Cloudflare Email Sending 绑定，未配绑定才走 Resend |
+| `RESEND_FROM` | 可选 | Resend 发信人，如 `Inquiries <inquiries@yourdomain.com>` |
 
-**邮件通知用的是 Resend**（`api.resend.com`）。注册后拿到 API Key，按其指引在 DNS 里加一条 TXT 验证域名即可。不配置也不影响网站和存储，只是你不会即时收到提醒——那就每天打开一次导出链接看新询盘。
+**邮件发送优先走 Cloudflare Email Sending**（`send_email` 绑定，已在 `wrangler.jsonc` 声明）：域名在 CF 后台接入 Email Sending，收件地址在 Destination Addresses 里验证。没有配置发送通道时，询盘只存 D1、不发邮件。`RESEND_API_KEY` 作为备用通道，按需再配。
+
+**每日日报**：Worker 的 Cron Trigger 每天 01:00 UTC（北京时间 09:00）汇总过去 24 小时的浏览量、访客、新增询盘、未处理条数、来源国和热门页面，发到 `NOTIFY_TO`。也可用 `GET /api/digest?key=<LEAD_EXPORT_KEY>` 手动触发一封。
 
 ---
 
@@ -207,6 +209,6 @@ https://yourdomain.com/api/leads?key=你的LEAD_EXPORT_KEY&status=new
 | 打开 `/inquiry` 报 404 | 文件名必须是 `inquiry.html`，且与 `index.html` 同级 |
 | 表单提交报 405 / 404 | `functions/api/inquiry.js` 路径错了；Cloudflare Pages 里目录必须是 `functions/api/` |
 | 表单成功但 D1 没数据 | D1 绑定名不是 `DB`，或绑定后没重新部署 |
-| 收不到通知邮件 | 没设 `RESEND_API_KEY` / `NOTIFY_TO`；或 `RESEND_FROM` 用了未验证的域名 |
+| 收不到通知邮件 / 日报 | 没设 `NOTIFY_TO`；或 Email Sending 域名未接入、收件地址未验证；备用 Resend 的 `RESEND_API_KEY` 也未配 |
 | WhatsApp 按钮点了没反应 | `config.js` 里的号码带了 `+`、空格或括号 |
 | 改了 `config.js` 但页面没变 | 浏览器缓存；`assets/*` 缓存 1 小时，强刷一次（Ctrl+F5） |

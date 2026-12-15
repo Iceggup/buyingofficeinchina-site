@@ -16,12 +16,13 @@
  * Bindings (declared in wrangler.jsonc):
  *   DB               D1 database binding  (required to store leads)
  *   ASSETS           static assets binding (auto-created)
+ *   EMAIL            Cloudflare Email Sending binding (optional mail provider)
  *
  * Environment variables (Worker settings, not in this file):
- *   NOTIFY_TO        where the email notification goes
- *   RESEND_API_KEY   optional — without it, leads are stored but no email is sent
- *   RESEND_FROM      optional — e.g. "Inquiries <inquiries@buyingofficeinchina.com>"
- *   LEAD_EXPORT_KEY  shared secret for /api/leads; without it the endpoint is 404
+ *   NOTIFY_TO        where the inquiry notification and daily digest go
+ *   RESEND_API_KEY   optional alternate provider — if set, used when EMAIL is absent
+ *   RESEND_FROM      optional sender override; default inquiries@buyingofficeinchina.com
+ *   LEAD_EXPORT_KEY  shared secret for /api/leads and /api/digest; without it the endpoint is 404
  *
  * Dependency-free on purpose: no build step, no npm packages.
  */
@@ -82,9 +83,46 @@ function csvCell(v) {
   return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
 
+/**
+ * Outbound mail: prefers the Cloudflare Email Sending binding when present,
+ * falls back to Resend when its API key is configured. Throws if neither
+ * provider is available, so callers can store the lead anyway and report it.
+ */
+async function sendMail(env, { to, subject, html, text, replyTo }) {
+  const from = env.RESEND_FROM || "Inquiries <inquiries@buyingofficeinchina.com>";
+  const plain = text || html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+
+  if (env.EMAIL && typeof env.EMAIL.send === "function") {
+    const msg = { to, from, subject, html, text: plain };
+    if (replyTo) msg.replyTo = replyTo;
+    await env.EMAIL.send(msg);
+    return { provider: "cf-email" };
+  }
+
+  if (env.RESEND_API_KEY) {
+    const body = { from, to: [to], subject, html };
+    if (replyTo) body.reply_to = replyTo;
+    const resp = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + env.RESEND_API_KEY,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(body)
+    });
+    if (!resp.ok) throw new Error("resend-" + resp.status);
+    return { provider: "resend" };
+  }
+
+  throw new Error("no-mail-provider");
+}
+
+function hasMailProvider(env) {
+  return !!(env.EMAIL && typeof env.EMAIL.send === "function") || !!env.RESEND_API_KEY;
+}
+
 /** Security + cache headers, replacing the old Pages `_headers` file. */
-function polish(response, pathname) {
-  const h = new Headers(response.headers);
+function polish(response, pathname) {  const h = new Headers(response.headers);
   h.set("X-Content-Type-Options", "nosniff");
   h.set("X-Frame-Options", "DENY");
   h.set("Referrer-Policy", "strict-origin-when-cross-origin");
@@ -169,7 +207,7 @@ async function handleInquiry(request, env) {
   }
 
   // ---------- email notification (optional) ----------
-  if (env.RESEND_API_KEY && env.NOTIFY_TO) {
+  if (env.NOTIFY_TO) {
     const rows = [
       ["Company", data.company],
       ["Name", data.name],
@@ -195,19 +233,11 @@ async function handleInquiry(request, env) {
       `<p style="color:#777;font-size:12px">From ${esc(ip)} (${esc(ipCountry)})</p>`;
 
     try {
-      await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          Authorization: "Bearer " + env.RESEND_API_KEY,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          from: env.RESEND_FROM || "Inquiries <onboarding@resend.dev>",
-          to: [env.NOTIFY_TO],
-          reply_to: data.email,
-          subject: `Inquiry — ${data.company} (${data.country}) — ${data.category}`,
-          html
-        })
+      await sendMail(env, {
+        to: env.NOTIFY_TO,
+        replyTo: data.email,
+        subject: `Inquiry — ${data.company} (${data.country}) — ${data.category}`,
+        html
       });
     } catch {
       // the lead is already stored; a failed notification must not fail the request
@@ -253,6 +283,112 @@ async function handleLeads(request, env) {
       "Cache-Control": "no-store"
     }
   });
+}
+
+/* --------------------------- pageview log + daily digest --------------------------- */
+
+/** Cookieless visitor approximation: djb2 over IP + UA, hex string. */
+function hashVisitor(ip, ua) {
+  const str = String(ip || "") + "|" + String(ua || "");
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
+  return h.toString(16);
+}
+
+/** Only public HTML pages are logged; API, admin, assets and files are skipped. */
+function isPublicPage(pathname) {
+  if (pathname.startsWith("/api/") || pathname.startsWith("/admin") || pathname.startsWith("/assets/")) return false;
+  const seg = pathname.split("/").pop() || "";
+  if (seg.includes(".")) return false; // static assets, robots, sitemap, favicon
+  return true;
+}
+
+async function logPageview(request, env) {
+  if (!env.DB) return;
+  const url = new URL(request.url);
+  if (!isPublicPage(url.pathname)) return;
+  const ip = request.headers.get("CF-Connecting-IP") || "";
+  const ua = (request.headers.get("User-Agent") || "").slice(0, 300);
+  const country = request.headers.get("CF-IPCountry") || "";
+  const referrer = (request.headers.get("Referer") || "").slice(0, 300);
+  try {
+    await env.DB.prepare(
+      `INSERT INTO pageviews (path, country, referrer, visitor_hash) VALUES (?1,?2,?3,?4)`
+    ).bind(url.pathname, country, referrer, hashVisitor(ip, ua)).run();
+  } catch { /* table missing or write failed — must not break the page */ }
+}
+
+async function oneRow(env, sql, binds) {
+  const r = await env.DB.prepare(sql).bind(...(binds || [])).first();
+  return r || {};
+}
+
+function digestCard(label, value) {
+  return `<td style="padding:12px 16px;background:#faf7f1;border-radius:10px"><div style="font-size:12px;color:#7a7266">${label}</div><div style="font-size:22px;font-weight:700">${value}</div></td>`;
+}
+
+function digestTable(arr, label) {
+  if (!arr.length) return "<p style='color:#777;font-size:13px'>过去 24 小时暂无数据</p>";
+  return "<table cellpadding='6' style='border-collapse:collapse;margin:6px 0'>" +
+    arr.map((r) =>
+      `<tr><td style="border-bottom:1px solid #eee">${esc(label === "country" ? (r.country || "?") : r.path)}</td>` +
+      `<td style="border-bottom:1px solid #eee;text-align:right">${r.n}</td></tr>`
+    ).join("") + "</table>";
+}
+
+function buildDigestHtml(c, source) {
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="margin:0;background:#fff;font-family:-apple-system,Segoe UI,Roboto,sans-serif;color:#1b1815">
+  <div style="max-width:640px;margin:0 auto;padding:24px 18px">
+    <h2 style="margin:0 0 4px">站点日报 · buyingofficeinchina.com</h2>
+    <p style="color:#777;font-size:13px;margin:0 0 18px">过去 24 小时${source === "manual" ? "（手动触发）" : ""} · UV 为无 Cookie 粗略估算（IP+UA）</p>
+    <table cellpadding="10" style="border-collapse:separate;border-spacing:8px 0;margin:0 0 18px">
+      <tr>${digestCard("页面浏览 PV", c.pv)}${digestCard("访客 UV", c.uv)}${digestCard("新增询盘", c.leads)}${digestCard("未处理询盘", c.outstanding)}</tr>
+    </table>
+    <p style="font-size:13px;color:#4a443c;margin:0 0 4px">近 7 天询盘：<strong>${c.weekLeads}</strong> 条</p>
+    <h3 style="font-size:15px;margin:18px 0 6px">主要来源国</h3>
+    ${digestTable(c.countries, "country")}
+    <h3 style="font-size:15px;margin:18px 0 6px">热门页面</h3>
+    ${digestTable(c.paths, "path")}
+    <p style="color:#777;font-size:12px;margin-top:22px">收件箱：https://buyingofficeinchina.com/admin</p>
+  </div></body></html>`;
+}
+
+async function runDigest(env, source) {
+  if (!env.DB) return { ok: false, reason: "no-db" };
+
+  const pv = await oneRow(env,
+    `SELECT COUNT(*) AS pv, COUNT(DISTINCT visitor_hash) AS uv FROM pageviews WHERE ts > datetime('now','-1 day')`);
+  const leads = await oneRow(env,
+    `SELECT COUNT(*) AS n, SUM(CASE WHEN status='new' THEN 1 ELSE 0 END) AS new FROM inquiries WHERE created_at > datetime('now','-1 day')`);
+  const outstanding = await oneRow(env, `SELECT COUNT(*) AS n FROM inquiries WHERE status='new'`);
+  const week = await oneRow(env, `SELECT COUNT(*) AS n FROM inquiries WHERE created_at > datetime('now','-7 days')`);
+
+  const countries = (await env.DB.prepare(
+    `SELECT country, COUNT(*) AS n FROM pageviews WHERE ts > datetime('now','-1 day') AND country <> '' GROUP BY country ORDER BY n DESC LIMIT 5`
+  ).all()).results || [];
+  const paths = (await env.DB.prepare(
+    `SELECT path, COUNT(*) AS n FROM pageviews WHERE ts > datetime('now','-1 day') GROUP BY path ORDER BY n DESC LIMIT 5`
+  ).all()).results || [];
+
+  const counts = {
+    pv: pv.pv || 0, uv: pv.uv || 0,
+    leads: leads.n || 0, newLeads: leads.new || 0,
+    outstanding: outstanding.n || 0, weekLeads: week.n || 0,
+    countries, paths
+  };
+
+  if (!hasMailProvider(env) || !env.NOTIFY_TO) return { ok: false, reason: "no-mail-config", counts };
+
+  try {
+    await sendMail(env, {
+      to: env.NOTIFY_TO,
+      subject: `站点日报 · ${counts.pv} 次浏览 / ${counts.leads} 条询盘`,
+      html: buildDigestHtml(counts, source)
+    });
+    return { ok: true, counts };
+  } catch (e) {
+    return { ok: false, reason: String((e && e.message) || e), counts };
+  }
 }
 
 /* --------------------------- admin inbox (/admin) ---------------------------
@@ -584,6 +720,15 @@ export default {
       return handleLeads(request, env);
     }
 
+    if (path === "/api/digest") {
+      if (request.method !== "GET") return json({ ok: false, error: "Method not allowed." }, 405);
+      if (!env.LEAD_EXPORT_KEY || url.searchParams.get("key") !== env.LEAD_EXPORT_KEY) {
+        return new Response("Not found", { status: 404 });
+      }
+      const res = await runDigest(env, "manual");
+      return json(res, res.ok ? 200 : 500);
+    }
+
     if (path.startsWith("/api/")) {
       return json({ ok: false, error: "Not found." }, 404);
     }
@@ -593,7 +738,13 @@ export default {
       return new Response("Method not allowed.", { status: 405 });
     }
 
+    if (request.method === "GET") await logPageview(request, env);
+
     const asset = await env.ASSETS.fetch(request);
     return polish(asset, path);
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runDigest(env, "cron"));
   }
 };
