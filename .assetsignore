@@ -13,3 +13,4 @@ DEPLOY.md
 .gitignore
 .vscode/
 node_modules/
+.wrangler/
